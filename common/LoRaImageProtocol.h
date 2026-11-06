@@ -8,7 +8,7 @@ constexpr uint8_t LI0 = 0x4C, LI1 = 0x49, VERSION = 1;
 // Regulatory profile for this experiment.  E32 power levels are 20/17/14/10 dBm;
 // 10 dBm (10 mW) is the highest selectable level that is not above 20 mW.
 constexpr uint8_t E32_CHANNEL_921_MHZ = 0x3B;  // 862 MHz + 0x3B = 921 MHz
-constexpr uint8_t E32_SPED_9600_2400 = 0x1A;  // 8N1, UART 9600, air rate 2.4 kbps
+constexpr uint8_t E32_SPED_9600_2400 = 0x1B;  // 8N1, UART 9600, air rate 2.4 kbps
 constexpr uint8_t E32_OPTION_10_DBM = 0x43;   // push-pull I/O, 10 dBm
 constexpr uint32_t MIN_FRAME_START_INTERVAL_MS = 1000;
 enum PacketType : uint8_t { IMAGE_START=1, IMAGE_DATA=2, IMAGE_END=3, NACK=4, ACK_COMPLETE=5, ABORT=6 };
