@@ -11,7 +11,9 @@ constexpr uint32_t MAX_TX_PER_HOUR_MS = 360UL * 1000UL;
 
 // E32の現在の無線速度と、安全側に倒すためのマージン
 constexpr uint32_t E32_AIR_RATE_BPS = 4800;
-constexpr uint32_t AIRTIME_MARGIN_MS = 120;
+constexpr uint32_t AIRTIME_MARGIN_MS = 180;
+
+uint32_t transferStartedAt = 0;
 
 // 1時間分の送信履歴。最大でも約32 KB程度。
 struct TxRecord {
@@ -69,6 +71,18 @@ void recordTransmission(uint32_t airtimeMs) {
   }
 }
 
+const char *packetTypeName(uint8_t type) {
+  switch (type) {
+    case IMAGE_START:  return "START";
+    case IMAGE_DATA:   return "DATA";
+    case IMAGE_END:    return "END";
+    case NACK:         return "NACK";
+    case ACK_COMPLETE: return "ACK";
+    case ABORT:        return "ABORT";
+    default:           return "UNKNOWN";
+  }
+}
+
 bool sendFrameWithDutyControl(
   HardwareSerial &serial,
   int auxPin,
@@ -84,10 +98,33 @@ bool sendFrameWithDutyControl(
 
   if (airtimeMs > MAX_CONTINUOUS_TX_MS) {
     Serial.printf(
-      "TX blocked: estimated airtime %lu ms exceeds burst limit\n",
-      airtimeMs
+      "[BLOCK] %s: estimated %lu ms exceeds %lu ms limit\n",
+      packetTypeName(type),
+      static_cast<unsigned long>(airtimeMs),
+      static_cast<unsigned long>(MAX_CONTINUOUS_TX_MS)
     );
     return false;
+  }
+
+  if (type == IMAGE_DATA) {
+    uint32_t percent = (uint32_t(sequence + 1) * 100UL) / total;
+
+    Serial.printf(
+      "[TX] DATA %u/%u (%lu%%), %u byte, air %.3f s\n",
+      sequence + 1,
+      total,
+      static_cast<unsigned long>(percent),
+      length,
+      airtimeMs / 1000.0f
+    );
+  } else {
+    Serial.printf(
+      "[TX] %s, image=%u, %u byte, air %.3f s\n",
+      packetTypeName(type),
+      imageId,
+      length,
+      airtimeMs / 1000.0f
+    );
   }
 
   waitForHourlyLimit(airtimeMs);
@@ -95,16 +132,17 @@ bool sendFrameWithDutyControl(
   if (!sendFrame(
     serial, auxPin, type, imageId, sequence, total, payload, length
   )) {
+    Serial.printf("[ERROR] %s transmission failed\n", packetTypeName(type));
     return false;
   }
 
   recordTransmission(airtimeMs);
 
-  const uint32_t restMs = airtimeMs * REST_MULTIPLIER + REST_MARGIN_MS;
+  const uint32_t restMs =
+    airtimeMs * REST_MULTIPLIER + REST_MARGIN_MS;
 
   Serial.printf(
-    "TX %.3f s -> rest %.3f s\n",
-    airtimeMs / 1000.0f,
+    "[WAIT] %.3f s\n",
     restMs / 1000.0f
   );
 
@@ -155,7 +193,16 @@ bool getJpeg(size_t &size,uint32_t &sum) {
   return false;
 }
 bool transfer(size_t size, uint32_t sum) {
+  transferStartedAt = millis();
   uint16_t total = (size + 31) / 32;
+  Serial.println();
+  Serial.println("===== LoRa image transfer start =====");
+  Serial.printf("Image ID : %u\n", imageId);
+  Serial.printf("JPEG size: %u byte\n", unsigned(size));
+  Serial.printf("Packets  : %u x max 32 byte\n", total);
+  Serial.printf("Air rate : %lu bps\n",
+                static_cast<unsigned long>(E32_AIR_RATE_BPS));
+  Serial.println("=====================================");
   uint8_t start[8];
 
   write32(start, size);
@@ -190,7 +237,17 @@ bool transfer(size_t size, uint32_t sum) {
       }
 
       if (f.id != imageId) continue;
-      if (f.type == ACK_COMPLETE) return true;
+      if (f.type == ACK_COMPLETE) {
+        uint32_t elapsedMs = millis() - transferStartedAt;
+
+        Serial.printf(
+          "[DONE] LoRa transfer elapsed: %lu.%03lu s\n",
+          static_cast<unsigned long>(elapsedMs / 1000),
+          static_cast<unsigned long>(elapsedMs % 1000)
+        );
+
+        return true;
+      }
       if (f.type == ABORT) return false;
 
       if (

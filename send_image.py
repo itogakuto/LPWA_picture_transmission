@@ -83,18 +83,27 @@ def main() -> None:
         device.flush()
         print("ESP32へ投入しました。LoRa転送完了を待っています...")
 
-        deadline = time.monotonic() + 360
+        deadline = time.monotonic() + 900
         while time.monotonic() < deadline:
-            message = device.readline().decode("utf-8", errors="replace").strip()
+            message = device.readline().decode(
+                "utf-8",
+                errors="replace"
+            ).strip()
+
             if not message:
                 continue
+
             print(message)
+
             if message in ("complete", "Transfer complete"):
                 print("完了: 受信側が画像復元を確認しました。Google Drive側の保存結果を確認してください。")
                 return
-            if message in ("fasled", "Transfer failed"):
-                raise SystemExit("LoRa転送に失敗しました。")
-        raise SystemExit("タイムアウト: 送信側の応答がありません。")
+
+            if message in ("failed", "Transfer failed"):
+                print("失敗: 送信側が転送失敗を報告しました。")
+                return
+
+        print("タイムアウト: 送信側の応答がありません。")
 
 
 if __name__ == "__main__":
