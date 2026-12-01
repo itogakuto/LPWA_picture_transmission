@@ -9,10 +9,6 @@ constexpr uint32_t REST_MARGIN_MS = 100;
 constexpr uint32_t DUTY_WINDOW_MS = 60UL * 60UL * 1000UL;
 constexpr uint32_t MAX_TX_PER_HOUR_MS = 360UL * 1000UL;
 
-// E32の現在の無線速度と、安全側に倒すためのマージン
-constexpr uint32_t E32_AIR_RATE_BPS = 4800;
-constexpr uint32_t AIRTIME_MARGIN_MS = 180;
-
 uint32_t transferStartedAt = 0;
 
 // 1時間分の送信履歴。最大でも約32 KB程度。
@@ -25,13 +21,6 @@ constexpr uint16_t TX_HISTORY_SIZE = 4096;
 TxRecord txHistory[TX_HISTORY_SIZE];
 uint16_t txHistoryHead = 0;
 uint16_t txHistoryCount = 0;
-
-uint32_t estimateAirtimeMs(size_t frameBytes) {
-  uint32_t serialTimeMs =
-    (frameBytes * 8UL * 1000UL + E32_AIR_RATE_BPS - 1) / E32_AIR_RATE_BPS;
-
-  return serialTimeMs + AIRTIME_MARGIN_MS;
-}
 
 uint32_t usedAirtimeLastHour() {
   const uint32_t now = millis();
@@ -71,6 +60,25 @@ void recordTransmission(uint32_t airtimeMs) {
   }
 }
 
+// E32が送信処理へ入り(AUX=LOW)、送信完了後に待機状態へ戻る(AUX=HIGH)
+// まで待つ。LOW→HIGHを確認できない場合は失敗扱い。
+bool waitForAuxLowThenHigh(int auxPin, uint32_t timeoutMs) {
+  const uint32_t startedAt = millis();
+  bool sawLow = (digitalRead(auxPin) == LOW);
+
+  while (millis() - startedAt < timeoutMs) {
+    if (digitalRead(auxPin) == LOW) {
+      sawLow = true;
+    } else if (sawLow) {
+      return true;  // AUXの LOW → HIGH を確認
+    }
+
+    delay(1);
+  }
+
+  return false;
+}
+
 const char *packetTypeName(uint8_t type) {
   switch (type) {
     case IMAGE_START:  return "START";
@@ -94,40 +102,39 @@ bool sendFrameWithDutyControl(
   uint8_t length
 ) {
   const size_t frameBytes = 13 + length;
-  const uint32_t airtimeMs = estimateAirtimeMs(frameBytes);
 
-  if (airtimeMs > MAX_CONTINUOUS_TX_MS) {
-    Serial.printf(
-      "[BLOCK] %s: estimated %lu ms exceeds %lu ms limit\n",
-      packetTypeName(type),
-      static_cast<unsigned long>(airtimeMs),
-      static_cast<unsigned long>(MAX_CONTINUOUS_TX_MS)
-    );
-    return false;
-  }
+  // 送信前に、最悪値350 ms分を確保する。
+  // 実測後に360秒/hを超えることを防ぐための安全側の予約。
+  waitForHourlyLimit(MAX_CONTINUOUS_TX_MS);
 
   if (type == IMAGE_DATA) {
-    uint32_t percent = (uint32_t(sequence + 1) * 100UL) / total;
+    const uint32_t percent =
+      (uint32_t(sequence + 1) * 100UL) / total;
 
     Serial.printf(
-      "[TX] DATA %u/%u (%lu%%), %u byte, air %.3f s\n",
+      "[TX] DATA %u/%u (%lu%%), frame=%u byte\n",
       sequence + 1,
       total,
       static_cast<unsigned long>(percent),
-      length,
-      airtimeMs / 1000.0f
+      static_cast<unsigned int>(frameBytes)
     );
   } else {
     Serial.printf(
-      "[TX] %s, image=%u, %u byte, air %.3f s\n",
+      "[TX] %s, image=%u, frame=%u byte\n",
       packetTypeName(type),
       imageId,
-      length,
-      airtimeMs / 1000.0f
+      static_cast<unsigned int>(frameBytes)
     );
   }
 
-  waitForHourlyLimit(airtimeMs);
+  // E32が送信可能な待機状態であることを確認する。
+  if (!auxReady(auxPin)) {
+    Serial.printf("[ERROR] %s: AUX is not ready\n", packetTypeName(type));
+    return false;
+  }
+
+  // UARTへ渡す直前から計測開始。
+  const uint32_t txStartedAt = millis();
 
   if (!sendFrame(
     serial, auxPin, type, imageId, sequence, total, payload, length
@@ -136,17 +143,46 @@ bool sendFrameWithDutyControl(
     return false;
   }
 
-  recordTransmission(airtimeMs);
+  // E32が実際の送信を終え、AUXがHIGHへ戻るまで待つ。
+  if (!waitForAuxLowThenHigh(auxPin, 5000)) {
+    Serial.printf(
+      "[ERROR] %s: AUX LOW->HIGH was not observed\n",
+      packetTypeName(type)
+    );
 
+    // 状態不明のまま次を送らない。安全側で最大休止する。
+    delay(MAX_CONTINUOUS_TX_MS * REST_MULTIPLIER + REST_MARGIN_MS);
+    return false;
+  }
+
+  // UART送出時間も含むため、実際の空中送信時間以上になる保守的な値。
+  const uint32_t measuredTxMs = millis() - txStartedAt;
+
+  // 実測値で1時間の送信量を記録する。
+  recordTransmission(measuredTxMs);
+
+  // 送信終了後から、実測時間の10倍 + 100 ms を休止する。
   const uint32_t restMs =
-    airtimeMs * REST_MULTIPLIER + REST_MARGIN_MS;
+    measuredTxMs * REST_MULTIPLIER + REST_MARGIN_MS;
 
   Serial.printf(
-    "[WAIT] %.3f s\n",
+    "[TX] actual %.3f s -> post-TX rest %.3f s\n",
+    measuredTxMs / 1000.0f,
     restMs / 1000.0f
   );
 
   delay(restMs);
+
+  if (measuredTxMs > MAX_CONTINUOUS_TX_MS) {
+    Serial.printf(
+      "[BLOCK] %s: actual %lu ms exceeds %lu ms limit\n",
+      packetTypeName(type),
+      static_cast<unsigned long>(measuredTxMs),
+      static_cast<unsigned long>(MAX_CONTINUOUS_TX_MS)
+    );
+    return false;
+  }
+
   return true;
 }
 
